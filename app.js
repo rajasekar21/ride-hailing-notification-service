@@ -1,38 +1,58 @@
 const express = require("express");
 const cors = require("cors");
 const amqp = require("amqplib");
+const promClient = require("prom-client");
+const logger = require("./shared/logger");
+const correlationMiddleware = require("./shared/correlationMiddleware");
 
 const app = express();
 
 app.use(cors());
 app.use(express.json());
+app.use(correlationMiddleware);
 
 const RABBITMQ_URL = process.env.RABBITMQ_URL || "amqp://rabbitmq:5672";
 const EVENTS_EXCHANGE = process.env.EVENTS_EXCHANGE || "ride.events";
 const NOTIFICATION_QUEUE = process.env.NOTIFICATION_QUEUE || "notification.queue";
-let notificationEventsConsumedTotal = 0;
+
+// Prometheus metrics
+const register = new promClient.Registry();
+promClient.collectDefaultMetrics({ register });
+
+const notificationEventsConsumedTotal = new promClient.Counter({
+  name: 'notification_events_consumed_total',
+  help: 'Total number of notification events consumed',
+  registers: [register]
+});
 
 app.use((req, res, next) => {
-  const requestId = req.get("X-Request-ID") || `req-${Date.now()}`;
-  const traceId = req.get("X-Trace-ID") || requestId;
-  req.requestId = requestId;
-  req.traceId = traceId;
-  console.log(JSON.stringify({ requestId, traceId, method: req.method, path: req.path, body: req.body }));
+  const startMs = Date.now();
+  req.requestId = req.correlationId;
+  req.traceId = req.correlationId;
+  logger.info({ correlationId: req.correlationId, method: req.method, path: req.path }, "request started");
+  res.on("finish", () => {
+    logger.info({
+      correlationId: req.correlationId,
+      method: req.method,
+      path: req.path,
+      statusCode: res.statusCode,
+      durationMs: Date.now() - startMs
+    }, "request completed");
+  });
   next();
 });
 
 app.post("/v1/notifications", (req, res) => {
   const notification = req.body;
-  console.log(JSON.stringify({ type: "notification", traceId: req.traceId, payload: notification }));
+  logger.info({ correlationId: req.correlationId, type: "notification", payload: notification }, "notification request");
   res.status(201).send({ status: "sent", notification });
 });
 
 app.get("/health", (req, res) => res.send("OK"));
 
-app.get("/metrics", (req, res) => {
-  res.send({
-    notification_events_consumed_total: notificationEventsConsumedTotal
-  });
+app.get("/metrics", async (req, res) => {
+  res.set('Content-Type', register.contentType);
+  res.end(await register.metrics());
 });
 
 async function startNotificationConsumer() {
@@ -49,25 +69,27 @@ async function startNotificationConsumer() {
         if (!msg) return;
         try {
           const event = JSON.parse(msg.content.toString());
-          notificationEventsConsumedTotal += 1;
-          console.log(JSON.stringify({ type: "notification_event", event }));
+          notificationEventsConsumedTotal.inc();
+          logger.info({ type: "notification_event", event }, "notification event consumed");
           channel.ack(msg);
         } catch (err) {
-          console.error(JSON.stringify({ level: "error", event: "notification_consumer_failed", error: err.message }));
+          logger.info({ event: "notification_consumer_failed", error: err.message }, "notification consumer failed");
           channel.nack(msg, false, false);
         }
       });
       break;
     } catch (err) {
-      console.error(JSON.stringify({ level: "warn", event: "notification_consumer_connect_retry", error: err.message }));
+      logger.info({ event: "notification_consumer_connect_retry", error: err.message }, "notification consumer connect retry");
       await new Promise((resolve) => setTimeout(resolve, 3000));
     }
   }
 }
 
-app.listen(3000, () => {
-  console.log("Notification service running on port 3000");
+const PORT = process.env.PORT || 3000;
+
+app.listen(PORT, () => {
+  logger.info({ service: "notification", port: PORT }, "service started");
   startNotificationConsumer().catch((err) => {
-    console.error(JSON.stringify({ level: "error", event: "notification_consumer_start_failed", error: err.message }));
+    logger.info({ event: "notification_consumer_start_failed", error: err.message }, "notification consumer start failed");
   });
 });
